@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Project S.T.O.R.M.
 // @namespace    storable-demo-tools
-// @version      3.53
+// @version      3.54
 // @updateURL    https://raw.githubusercontent.com/andrewsmalley-code/project-storm/main/project-storm.user.js
 // @downloadURL  https://raw.githubusercontent.com/andrewsmalley-code/project-storm/main/project-storm.user.js
 // @description  Project S.T.O.R.M. (Solutions Team Operations, Reporting & Maintenance): one-click demo account maintenance for Storable Edge, plus the FMS Report Puller
@@ -447,6 +447,36 @@
       }
     }
     return (parts.length ? parts.join('; ') : 'No auction tasks to complete') + '. Reload to see the new list.';
+  }
+
+  // Leads > Future Move-Ins, "Missed move-in" filter: every row has a Check in button. It opens a small box, "Complete Check-In" finishes it,
+  // and the row stays on the page until it is reloaded, so each row is remembered and only done once.
+  async function checkInMissedMoveIns(opts = {}) {
+    const wait = async (f, n = 40) => { for (let i = 0; i < n; i++) { const r = f(); if (r) return r; await s(250); } return null; };
+    const rowBtns = () => [...document.querySelectorAll('tbody button')].filter(b => visible(b) && /^Check in$/i.test(b.textContent.trim()));
+    await wait(() => rowBtns().length || /no (results|records)|nothing/i.test(document.body.innerText), 16);
+    const keyOf = b => ((b.closest('tr') || {}).textContent || '').replace(/\s+/g, ' ').trim().slice(0, 120);
+    const total = rowBtns().length;
+    if (opts.preview) return total ? 'Would check in ' + total + ' missed move-ins.' : 'No missed move-ins.';
+    const done = new Set(), bad = [];
+    for (let guard = 0; guard < 40 && !cancel; guard++) {
+      const b = rowBtns().find(x => !done.has(keyOf(x)));
+      if (!b) break;
+      const key = keyOf(b), who = (key.match(/^[A-Za-z' .-]+?(?=\s*\(|\s*\d)/) || [key.slice(0, 20)])[0].trim();
+      done.add(key);
+      say('Checking in ' + who + ' (' + (done.size - 1 - bad.length) + ' done)');
+      b.click();
+      const go = await wait(() => [...document.querySelectorAll('button')].find(x => visible(x) && /Complete Check-?In/i.test(x.textContent.trim())), 40);
+      if (!go) { bad.push(who + ' (the check-in box did not open)'); continue; }
+      await s(500);
+      go.click();
+      if (!await wait(() => /has been checked in/i.test(document.body.innerText), 80)) { bad.push(who + ' (no "checked in" message)'); }
+      const x = [...document.querySelectorAll('.modal button.close, button.close, [aria-label=Close]')].find(visible) || [...document.querySelectorAll('button')].find(z => visible(z) && /^Close$/.test(z.textContent.trim()));
+      x && x.click();
+      await s(1200);
+    }
+    const ok = done.size - bad.length;
+    return 'Checked in ' + ok + ' missed move-in' + (ok === 1 ? '' : 's') + (bad.length ? '; could not finish: ' + bad.join('; ') : '') + '. Reload to see the new list.';
   }
 
   // Billing > Autopay, Failed list: select all, Remove Payments, confirm. The page reloads after the removal, so the chain
@@ -1223,6 +1253,17 @@
       if (back) back.click();
     }
     if (!form) return fail('lead form did not open');
+    // Edge refuses to close a lead that has no email or phone ("Email can't be blank"), so such a lead gets demo contact details first;
+    // the form redraws after that, so it is found again before the close options are used
+    const fillIn = (el, v) => {
+      if (!el || !visible(el) || el.value) return false;
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(el, v);
+      ['input', 'change', 'blur'].forEach(ev => el.dispatchEvent(new Event(ev, { bubbles: true })));
+      return true;
+    };
+    const filled = [fillIn(document.querySelector('input[name="lead_event[tenant_attributes][email]"]'), 'demo@example.com'),
+      fillIn(document.querySelector('input[name="lead_event[tenant_attributes][phone_numbers_attributes][0][number]"]'), '5555550100')];
+    if (filled.some(Boolean)) { await s(900); form = await wait(getForm, 20) || form; }
     const radio = form.querySelector('input[name="lead_event[selected_action]"][value=close]');
     const sel = form.querySelector('select[name="lead_event[lead_attributes][close_reason_id]"]');
     const reason = sel && [...sel.options].find(o => o.text.trim() === CLOSE_REASON);
@@ -1539,6 +1580,7 @@
     { key: 'autopay', label: 'Autopay Failed Payments', path: '/payments/autopay', run: completeAutopay },
     { key: 'esign', label: 'E-sign (cancel pending)', path: '/signature_requests?filter_status%5B%5D=pending', run: completeEsign },
     { key: 'insurance', label: 'Expired Insurance (renew)', path: '/insurance?filter_status=Expired+insurance', run: completeInsurance },
+    { key: 'missedmoveins', label: 'Missed Move-Ins (check in)', path: '/leads/future_move_ins?filter_type=missed_move-in', run: checkInMissedMoveIns },
     { key: 'tasks', label: 'Checkbox Tasks', path: '/dashboard', run: completeCheckboxes },
     { key: 'leads', label: 'Close Old Leads', path: '/leads', run: startCloseOldLeads, nav: true },
     { key: 'followups', label: 'Close Past Follow-ups & Reservations', path: '/dashboard', run: startCloseFollowUps, nav: true },
@@ -1552,7 +1594,7 @@
 
   // ---------- time estimate: items found in a preview x seconds per item, learned from real runs ----------
   const RATE_KEY = 'storm_secs_per_item', PREVN_KEY = 'storm_preview_counts', OVERHEAD = 10; // OVERHEAD = seconds to open each task's page
-  const DEF_SPI = { emails: .4, sms: .3, letters: 1.5, auctions: 8, autopay: 1.5, esign: 1.5, insurance: 3, tasks: 8, leads: 4, followups: 4, moveout: 25, pastdue: 3, leadsSince: 4, moveoutSince: 25 };
+  const DEF_SPI = { emails: .4, sms: .3, letters: 1.5, auctions: 8, autopay: 1.5, esign: 1.5, insurance: 3, missedmoveins: 8, tasks: 8, leads: 4, followups: 4, moveout: 25, pastdue: 3, leadsSince: 4, moveoutSince: 25 };
   const rateOf = k => (loadJ(RATE_KEY, {})[k]) || DEF_SPI[k] || 3;
   // the number of items a step's report line is about ("Would clear 120 emails", "Would complete 5 letters, 3 notices")
   const countOf = t => {
@@ -1672,7 +1714,7 @@
 
     // one row per task
     const rows = [
-      { key: 'emails' }, { key: 'sms' }, { key: 'letters' }, { key: 'auctions' }, { key: 'autopay' }, { key: 'esign' }, { key: 'insurance' }, { key: 'tasks' },
+      { key: 'emails' }, { key: 'sms' }, { key: 'letters' }, { key: 'auctions' }, { key: 'autopay' }, { key: 'esign' }, { key: 'insurance' }, { key: 'missedmoveins' }, { key: 'tasks' },
       { key: 'leads', id: 'days', pre: 'older than', unit: 'days', def: 30, w: 56 },
       { key: 'followups' },
       { key: 'moveout', id: 'range', pre: 'moved in within', choices: [['1', '30 days'], ['2', '6 months'], ['3', '12 months']], def: '1' },
@@ -1835,8 +1877,11 @@
       // runs after Delinquency Tasks, Delinquency Tasks runs once more at the very end
       const makers = ['auctions', 'moveout', 'moveoutSince', 'pastdue'];
       const lastMaker = Math.max(...picked.map((d, i) => makers.includes(d.key) ? i : -1));
-      const dq = picked.findIndex(d => d.key === 'letters');
-      if (!st.preview && dq >= 0 && lastMaker > dq) picked.push(stepDef('letters'));
+      // (move-outs also send a Move-Out email that can fail, so Email Notifications gets the same extra pass)
+      ['letters', 'emails'].forEach(k => {
+        const at = picked.findIndex(d => d.key === k);
+        if (!st.preview && at >= 0 && lastMaker > at) picked.push(stepDef(k));
+      });
       const optsFor = { leads: { days },moveout: { range: st.vals.range }, pastdue: { keepPct }, leadsSince: { since: st.vals.since }, moveoutSince: { since: st.vals.since } };
       saveJ(LAST_KEY, st);
       setC({ base: facilityBase(), steps: picked.map(d => ({ key: d.key, opts: optsFor[d.key] || {} })), i: 0, results: [], preview: st.preview, t: Date.now() });
