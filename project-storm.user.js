@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Project S.T.O.R.M.
 // @namespace    storable-demo-tools
-// @version      3.52
+// @version      3.53
 // @updateURL    https://raw.githubusercontent.com/andrewsmalley-code/project-storm/main/project-storm.user.js
 // @downloadURL  https://raw.githubusercontent.com/andrewsmalley-code/project-storm/main/project-storm.user.js
 // @description  Project S.T.O.R.M. (Solutions Team Operations, Reporting & Maintenance): one-click demo account maintenance for Storable Edge, plus the FMS Report Puller
@@ -219,7 +219,8 @@
     ['send_insurance_cancellation', 'send_letter', 'insurance cancellations'],
     ['overlock', 'apply_overlock', 'overlocks'],
     ['cut_lock', 'cut_lock', 'cut locks'],
-    ['set_lien_status', 'apply_lien', 'lien statuses']
+    ['set_lien_status', 'apply_lien', 'lien statuses'],
+    ['call_tenant', 'tenant_called', 'call tenant tasks']
   ];
 
   async function completeLetters(opts = {}) {
@@ -304,6 +305,14 @@
       return future.sort((a, b) => b.at - a.at)[0] || null;
     };
 
+    // opens every "Needs Action" auction row (a row that is already open is left alone)
+    const expandAuctions = () => document.querySelectorAll('tr').forEach(r => {
+      if (!/needs action/i.test(r.textContent) || r.children.length <= 3) return;
+      const next = r.nextElementSibling;
+      if (next && visible(next) && /Unit\s+Tenant/i.test(next.textContent)) return; // already open
+      r.firstElementChild.click();
+    });
+    const soldMoveOuts = () => [...document.querySelectorAll('tr button')].filter(x => visible(x) && x.textContent.trim() === 'Move Out' && !x.closest('.modal-content, .modal, [role=dialog]'));
     const ids = await ledgers();
     const sales = await salesLeft();
     let tgt = null;
@@ -349,7 +358,12 @@
       document.querySelectorAll('tr').forEach(r => { if (/needs action/i.test(r.textContent) && r.children.length > 3 && ![...document.querySelectorAll('button')].some(b => b.textContent.trim() === 'Process' && visible(b))) r.firstElementChild.click(); });
       await s(1000);
       for (let guard = 0; guard < 40 && !cancel && await salesLeft(); guard++) {
-        const b = [...document.querySelectorAll('button')].find(x => x.textContent.trim() === 'Process' && !handled.has(nameOf(x)));
+        let b = [...document.querySelectorAll('button')].find(x => x.textContent.trim() === 'Process' && !handled.has(nameOf(x)));
+        if (!b) { // the auction rows fold up after each sale: open them again before giving up
+          expandAuctions();
+          await s(1200);
+          b = [...document.querySelectorAll('button')].find(x => x.textContent.trim() === 'Process' && !handled.has(nameOf(x)));
+        }
         if (!b) { failed.push('the page needs a reload to show the rest'); break; }
         const name = nameOf(b) || 'a tenant';
         handled.add(name);
@@ -399,6 +413,39 @@
       }
       parts.push('processed ' + done + ' auction ' + (done === 1 ? 'sale' : 'sales') + (failed.length ? '; could not finish: ' + failed.join('; ') : ''));
     }
+    // 3. sold units show a "Move Out" button instead of "Process": run the usual move-out wizard for each
+    if (!opts.preview && !cancel) {
+      expandAuctions();
+      await s(1200);
+      if (soldMoveOuts().length) {
+        const mh = moveOutHelpers();
+        let moved = 0; const bad = [], skip = new Set(); // a unit that fails is skipped, so one stuck unit cannot block the others
+        const unitOf = b => ((b.closest('tr') || document).textContent.trim().match(/^\S+/) || ['unit'])[0];
+        for (let guard = 0; guard < 25 && !cancel; guard++) {
+          let b = soldMoveOuts().find(x => !skip.has(unitOf(x)));
+          if (!b) { expandAuctions(); await s(1200); b = soldMoveOuts().find(x => !skip.has(unitOf(x))); }
+          if (!b) break;
+          const unit = unitOf(b);
+          say('Moving out sold auction unit ' + unit + ' (' + moved + ' done)');
+          b.click();
+          if (!await wait(() => /^Move-out \(/i.test(document.title) && mh.ready('Next'), 80)) { bad.push(unit + ' (move-out did not open)'); skip.add(unit); continue; }
+          const name = (document.title.match(/^Move-out \((.*?)\)/) || [])[1] || unit;
+          const reason = [...document.querySelectorAll('select[name*="reason"]')].find(visible);
+          if (reason && !reason.value) {
+            const o = [...reason.options].find(x => x.value && !/^(select|choose|-)/i.test(x.text.trim()));
+            if (o) { reason.value = o.value; reason.dispatchEvent(new Event('change', { bubbles: true })); await s(400); }
+          }
+          const err = await moveOutToPayment(mh);
+          const res = err || await moveOutPayAndFinish(name, mh);
+          if (/^Move-out complete/.test(res)) moved++;
+          else { bad.push(unit + ': ' + res); skip.add(unit); const out = mh.find('Cancel and Discard') || mh.find('Close'); if (out) out.click(); await s(1500); continue; }
+          const close = mh.find('Close') || document.querySelector('.modal button.close, button.close');
+          close && close.click();
+          await s(2500);
+        }
+        parts.push('moved out ' + moved + ' sold auction ' + (moved === 1 ? 'unit' : 'units') + (bad.length ? '; could not finish: ' + bad.join('; ') : ''));
+      }
+    }
     return (parts.length ? parts.join('; ') : 'No auction tasks to complete') + '. Reload to see the new list.';
   }
 
@@ -427,7 +474,7 @@
     if (!rm) return 'Remove Payments did not turn on after selecting.';
     rm.click();
     let ok = null;
-    for (let i = 0; i < 40 && !ok; i++) { await s(250); ok = [...document.querySelectorAll('button')].find(b => visible(b) && /^Remove payments$/.test(b.textContent.trim())); }
+    for (let i = 0; i < 40 && !ok; i++) { await s(250); ok = [...document.querySelectorAll('button, a.btn, a.ok')].find(b => visible(b) && /^Remove payments$/.test(b.textContent.trim())); } // the confirm is a link, not a button
     if (!ok) return 'The confirm box did not appear.';
     sessionStorage.setItem(KEY, JSON.stringify({ n: saved.n + n, rounds: saved.rounds + 1 }));
     ok.click();
@@ -1784,7 +1831,13 @@
       if (st.on.leads && !st.reset && !(days >= 1)) { msg.textContent = 'Enter the lead age in days (1 or more).'; return; }
       if (st.on.pastdue && !(keepPct >= 0 && keepPct <= 100)) { msg.textContent = 'Keep % must be between 0 and 100.'; return; }
       if (!document.body.innerText.includes('Demo Data')) { msg.textContent = 'This only runs in a Demo Data facility.'; return; }
-      const optsFor = { leads: { days }, moveout: { range: st.vals.range }, pastdue: { keepPct }, leadsSince: { since: st.vals.since }, moveoutSince: { since: st.vals.since } };
+      // auction sales, move-outs and past-due payments create NEW delinquency tasks (such as "remove overlock"), so when one of them
+      // runs after Delinquency Tasks, Delinquency Tasks runs once more at the very end
+      const makers = ['auctions', 'moveout', 'moveoutSince', 'pastdue'];
+      const lastMaker = Math.max(...picked.map((d, i) => makers.includes(d.key) ? i : -1));
+      const dq = picked.findIndex(d => d.key === 'letters');
+      if (!st.preview && dq >= 0 && lastMaker > dq) picked.push(stepDef('letters'));
+      const optsFor = { leads: { days },moveout: { range: st.vals.range }, pastdue: { keepPct }, leadsSince: { since: st.vals.since }, moveoutSince: { since: st.vals.since } };
       saveJ(LAST_KEY, st);
       setC({ base: facilityBase(), steps: picked.map(d => ({ key: d.key, opts: optsFor[d.key] || {} })), i: 0, results: [], preview: st.preview, t: Date.now() });
       ov.remove();
