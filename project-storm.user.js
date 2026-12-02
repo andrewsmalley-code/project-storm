@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Project S.T.O.R.M.
 // @namespace    storable-demo-tools
-// @version      3.54
+// @version      3.62
 // @updateURL    https://raw.githubusercontent.com/andrewsmalley-code/project-storm/main/project-storm.user.js
 // @downloadURL  https://raw.githubusercontent.com/andrewsmalley-code/project-storm/main/project-storm.user.js
 // @description  Project S.T.O.R.M. (Solutions Team Operations, Reporting & Maintenance): one-click demo account maintenance for Storable Edge, plus the FMS Report Puller
@@ -9,13 +9,14 @@
 // @match        https://storedgefms.com/*
 // @match        https://*.smdservers.net/*
 // @match        https://analytics.storedge.com/*
+// @match        https://enterprise.storedge.com/*
 // @grant        none
 // @run-at       document-end
 // ==/UserScript==
 
 (function () {
   'use strict';
-  if (location.hostname === 'analytics.storedge.com') document.documentElement.setAttribute('data-storm', window.top === window.self ? 'top' : 'frame'); // marker: the script is running here
+  document.documentElement.setAttribute('data-storm', window.top === window.self ? 'top' : 'frame'); // marker: the script is running here
   if (window.top !== window.self) {
     // inside a report frame (analytics.storedge.com): only listen for the report window's "save the PDF" request
     if (location.hostname === 'analytics.storedge.com') {
@@ -112,6 +113,8 @@
   status.textContent = 'Ready.';
   root.append(body, head);
   document.body.appendChild(root);
+  // single-page sites (Edge Enterprise) can rebuild the page and drop the button: put it back
+  setInterval(() => { if (!root.isConnected && document.body) document.body.appendChild(root); }, 1000);
   head.onclick = () => { body.style.display = body.style.display === 'none' ? 'block' : 'none'; };
 
   let busy = false;
@@ -2376,18 +2379,170 @@
     return 'FMS Report Puller is running.';
   }
 
+  // ---------- Active API Partners (Edge Enterprise > Settings > Corporate > API) ----------
+  // Lists every API partner switched On at the corporate level, ignoring names that contain "Storable" or "StorEDGE".
+  // From a Location (facility) page the button opens the Corporate page in a small window, which reads the list and sends it back here.
+  const API_PAGE = /\/settings\/corporate\/api\/?$/;
+  const API_FLAG = 'storm_apw_autorun';
+  // names with Storable / StorEDGE in them, plus Storable's own partners that do not carry the name
+  const API_EXCLUDE = /storable|storedge|^FMS$|^sE Support|^Shipping Consumer Manager$|^Walkthrough App$/i;
+  let apiWaiter = null, apiReady = false;
+
+  // reads the partner table on the Corporate API page, page after page
+  async function apiScan(setStatus) {
+    const readRows = () => [...document.querySelectorAll('tbody tr')].map(tr => {
+      const link = tr.querySelector('td a[href*="/corporate/api/"]');
+      if (!link) return null;
+      const btns = [...tr.querySelectorAll('.OnOffButton button')];
+      const activeBtn = btns.find(b => b.classList.contains('active'));
+      return { name: link.textContent.trim(), state: btns.length ? (activeBtn ? activeBtn.textContent.trim() : '?') : 'N/A' };
+    }).filter(Boolean);
+    const currentPage = () => { const li = document.querySelector('ul.pagination li.active'); return li ? parseInt(li.textContent, 10) : 1; };
+    const nextLink = () => { const li = document.querySelector('ul.pagination li[aria-label="Next"]'); return !li || li.classList.contains('disabled') ? null : li.querySelector('a'); };
+    const waitForPageChange = async (prevPage, prevFirst) => {
+      for (let t = 0; t < 100; t++) { // up to about 15 seconds
+        await s(150);
+        const rows = readRows();
+        if (currentPage() !== prevPage && rows.length && rows[0].name !== prevFirst) { await s(200); return true; }
+      }
+      return false;
+    };
+    for (let i = 0; i < 100 && !readRows().length; i++) await s(150); // wait for the table
+    const first = document.querySelector('ul.pagination li[aria-label="First"]:not(.disabled) a');
+    if (first) { first.click(); await s(800); }
+    const active = [], counts = { on: 0, off: 0, na: 0, total: 0 };
+    for (let guard = 0; guard < 100; guard++) {
+      const rows = readRows(), page = currentPage();
+      setStatus('Scanning page ' + page + '...');
+      for (const r of rows) {
+        counts.total++;
+        if (r.state === 'On') { counts.on++; if (!API_EXCLUDE.test(r.name)) active.push(r.name); }
+        else if (r.state === 'Off') counts.off++; else counts.na++;
+      }
+      const next = nextLink();
+      if (!next) break;
+      const firstName = rows.length ? rows[0].name : '';
+      next.click();
+      if (!await waitForPageChange(page, firstName)) throw new Error('Timed out waiting for page ' + (page + 1));
+    }
+    const f = document.querySelector('ul.pagination li[aria-label="First"]:not(.disabled) a');
+    if (f) f.click();
+    active.sort((a, b) => a.localeCompare(b));
+    return { active, counts };
+  }
+
+  // the results window: a status line, the list, and a Copy button
+  function apiWindow() {
+    document.getElementById('apw-panel')?.remove();
+    const panel = document.createElement('div');
+    panel.id = 'apw-panel';
+    panel.style.cssText = 'position:fixed;right:16px;top:70px;z-index:99998;width:340px;max-height:70vh;background:#fff;border:1px solid #888;border-radius:6px;box-shadow:0 2px 10px rgba(0,0,0,.3);font:13px/1.4 Arial,sans-serif;color:#222;display:flex;flex-direction:column;';
+    panel.innerHTML = '<div style="padding:8px 10px;background:#056ece;color:#fff;border-radius:6px 6px 0 0;font-weight:bold;display:flex;justify-content:space-between;"><span>Active API Partners</span><span class="apw-x" style="cursor:pointer;" title="Close">\u00d7</span></div>'
+      + '<div style="padding:8px 10px;"><button class="apw-copy" style="padding:5px 10px;cursor:pointer;display:none;">Copy list</button><div class="apw-status" style="margin-top:6px;color:#555;"></div></div>'
+      + '<pre class="apw-out" style="margin:0;padding:0 10px 10px;overflow:auto;white-space:pre-wrap;font:12px/1.4 Consolas,monospace;"></pre>';
+    document.body.appendChild(panel);
+    const q = c => panel.querySelector(c);
+    const status = q('.apw-status'), out = q('.apw-out'), copy = q('.apw-copy');
+    let lastText = '';
+    q('.apw-x').onclick = () => panel.remove();
+    copy.onclick = async () => {
+      try { await navigator.clipboard.writeText(lastText); copy.textContent = 'Copied!'; } catch (e) { copy.textContent = 'Copy failed'; }
+      setTimeout(() => { copy.textContent = 'Copy list'; }, 1500);
+    };
+    return {
+      status: m => { status.textContent = m; },
+      done: d => {
+        lastText = (d.active || []).join('\n');
+        out.textContent = lastText || '(none)';
+        status.textContent = (d.active || []).length + ' active (excluding Storable). Scanned ' + d.counts.total + ': ' + d.counts.on + ' On, ' + d.counts.off + ' Off, ' + d.counts.na + ' N/A.';
+        copy.style.display = '';
+      }
+    };
+  }
+
+  // on the Corporate API page: scan, show the list, and (when opened by the Location-level button) send it back and close
+  async function apiRunHere() {
+    const win = apiWindow();
+    win.status('Reading the API partners...');
+    if (window.name === 'storm-api') { try { window.blur(); } catch (e) {} } // stay behind the page that asked
+    const sendBack = payload => {
+      if (window.name !== 'storm-api' || !window.opener) return;
+      try { window.opener.postMessage(Object.assign({ storm: 'api-partners' }, payload), '*'); } catch (e) {} // only partner names; the receiver checks who sent it
+      if (payload.ready) return; // just the "I started" note: the window stays open until the list is sent
+      setTimeout(() => { try { window.close(); } catch (e) {} }, 1500);
+    };
+    sendBack({ ready: true, closeLater: false }); // tells the Location page the script did start in this window
+    try {
+      const data = await apiScan(win.status);
+      win.done(data);
+      sendBack({ active: data.active, counts: data.counts });
+    } catch (e) {
+      win.status('Error: ' + e.message);
+      sendBack({ error: e.message });
+    }
+  }
+
+  async function apiPartners() {
+    if (onEnterprise) { // already on Edge Enterprise: go to the API page (or scan it, if this is the page)
+      const m = location.pathname.match(/^\/company\/([^/]+)/);
+      if (!m) return 'Open a company page in Edge Enterprise first.';
+      if (!API_PAGE.test(location.pathname)) {
+        try { sessionStorage.setItem(API_FLAG, '1'); } catch (e) {}
+        location.href = '/company/' + m[1] + '/settings/corporate/api';
+        return 'Opening the API settings page...';
+      }
+      apiRunHere();
+      return 'Scanning the API partners...';
+    }
+    // a Location (facility) page: the company id is in its link to Corporate
+    const link = [...document.querySelectorAll('a[href*="enterprise.storedge.com/company/"]')][0];
+    const id = link && (link.href.match(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i) || [])[0];
+    if (!id) return 'Could not find the Corporate link on this page. Open any Edge facility page first.';
+    // a wide window keeps Edge's full page layout, but it is parked in the bottom-right corner (only a sliver shows) and focus goes
+    // straight back to this page; it closes itself once the list has been sent back
+    const sw = window.screen.availWidth || 1280, sh = window.screen.availHeight || 800;
+    const w = window.open('https://enterprise.storedge.com/company/' + id + '/settings/corporate/api#storm-api', 'storm-api', 'width=1100,height=780,left=' + (sw - 140) + ',top=' + (sh - 120));
+    if (!w) return 'The browser blocked the small window. Allow pop-ups for this site, then click again.';
+    [100, 500, 1200, 2500].forEach(ms => setTimeout(() => { try { window.focus(); } catch (e) {} }, ms));
+    say('Reading the API partners from the Corporate level...');
+    apiReady = false;
+    return await new Promise(resolve => {
+      const t0 = Date.now();
+      let poll = null;
+      apiWaiter = res => { clearInterval(poll); apiWaiter = null; resolve(res); };
+      poll = setInterval(() => {
+        if (!apiWaiter) return;
+        if (!apiReady && Date.now() - t0 > 15000) { try { w.close(); } catch (e) {} apiWaiter('The Corporate window did not start S.T.O.R.M. In Chrome, open Manage extension for Tampermonkey and allow it on https://enterprise.storedge.com (Site access), then try again.'); }
+        else if (Date.now() - t0 > 150000) apiWaiter('No answer from the Corporate window. Try again.');
+        else if (w.closed) apiWaiter('The Corporate window was closed before it finished.');
+      }, 700);
+    });
+  }
+
+  // the Corporate window sends its list back here
+  window.addEventListener('message', ev => {
+    if (ev.origin !== 'https://enterprise.storedge.com' || !ev.data || ev.data.storm !== 'api-partners') return;
+    const d = ev.data;
+    if (d.ready) { apiReady = true; return; }
+    if (d.error) { apiWaiter && apiWaiter('Could not read the API partners: ' + d.error); return; }
+    apiWindow().done(d);
+    apiWaiter && apiWaiter(d.active.length + ' active API partners (excluding Storable). The list is in the window on the right.');
+  });
   // ---------- registry: where each tool applies ----------
   const onEdge = /storedgefms\.com$/i.test(location.hostname);
+  const onEnterprise = location.hostname === 'enterprise.storedge.com';
   const tools = [
     { label: 'Clear Edge Tasks', edgeOnly: true, hint: 'Open any page in a facility', ok: () => facilityBase() && !getC(), run: async () => { openChooser(); return 'Choose the tasks in the window.'; } },
-    { label: 'FMS Report Puller', hint: 'Open any Edge page, or log in to SiteLink MyHub', ok: () => true, run: fmsReportPuller }
+    { label: 'FMS Report Puller', noEnterprise: true, hint: 'Open any Edge page, or log in to SiteLink MyHub', ok: () => true, run: fmsReportPuller },
+    { label: 'Active API Partners', apiOnly: true, hint: 'Open any Edge facility page', ok: () => onEnterprise ? /^\/company\/[^/]+/.test(location.pathname) : !!document.querySelector('a[href*="enterprise.storedge.com/company/"]'), run: apiPartners }
   ];
 
   const buttons = tools.map(t => {
     const b = document.createElement('button');
     b.textContent = t.label;
-    if (t.edgeOnly && !onEdge) b.style.display = 'none';
     b.style.cssText = 'display:block;width:100%;margin:5px 0;padding:8px;border:0;border-radius:4px;font:15px ' + FONT + ';cursor:pointer;';
+    // each tool only shows where it applies (Edge facilities, Edge Enterprise, or the report sites)
+    if ((t.edgeOnly && !onEdge) || (t.apiOnly && !(onEdge || onEnterprise)) || (t.noEnterprise && onEnterprise)) b.style.display = 'none';
     b.onclick = async () => {
       if (busy) return;
       busy = true; cancel = false; refresh();
@@ -2456,6 +2611,14 @@
     document.cookie = 'storm_sl=; domain=smdservers.net; path=/; max-age=0';
     setTimeout(fmsReportPuller, 800);
   }
+  // sent here by the Active API Partners button (from a Location page, or from the menu here): scan the API settings page by itself
+  if (onEnterprise && API_PAGE.test(location.pathname)) {
+    let flagged = window.name === 'storm-api' || /storm-api/.test(location.hash);
+    try { flagged = flagged || sessionStorage.getItem(API_FLAG) === '1'; sessionStorage.removeItem(API_FLAG); } catch (e) {}
+    if (flagged) { body.style.display = 'block'; apiRunHere(); }
+  }
+  // the app is a single-page site: drop the partners window when the page changes away from the API settings
+  if (onEnterprise) setInterval(() => { if (!API_PAGE.test(location.pathname)) document.getElementById('apw-panel')?.remove(); }, 1000);
   setInterval(() => { const C = getC(); if (C) { C.t = Date.now(); setC(C); } }, 5000); // heartbeat: an abandoned chain goes stale
 
 })();
